@@ -10,8 +10,7 @@
 ![Platform](https://img.shields.io/badge/Platform-Linux%20(X11%20%2F%20Wayland)-FCC624?style=flat-square&logo=linux&logoColor=black)
 ![License](https://img.shields.io/badge/License-MIT-FF6B00?style=flat-square)
 
-<!-- Replace with a short screen recording GIF of the radial wheel in action -->
-![TangerineLinux Radial Wheel](assets/demo.gif)
+![TangerineLinux Demo](assets/demo.gif)
 
 </div>
 

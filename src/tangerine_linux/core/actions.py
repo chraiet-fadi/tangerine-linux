@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import multiprocessing
+import os
 import queue as py_queue
 import shutil
 import subprocess
+import time
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -22,6 +25,10 @@ from tangerine_linux.core.converters import (
 )
 from tangerine_linux.core.deps import find_ffmpeg, find_tesseract, install_command_for
 from tangerine_linux.core.router import MediaCategory
+
+U2NETP_MODEL_URL = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx"
+U2NETP_MIN_BYTES = 4_000_000
+AI_WORKER_TIMEOUT_SECONDS = 45.0
 
 AUDIO_CODEC_BY_EXT: dict[str, list[str]] = {
     ".mp3": ["-c:a", "libmp3lame", "-q:a", "2"],
@@ -492,21 +499,93 @@ def _action_pdf_metadata_info(src: Path, reserved: set[Path]) -> Path:
 # --- Ephemeral AI Child Processes (Zero-Idle-RAM via "spawn") ---
 
 
+def _ensure_u2netp_model(event_q: Any) -> Path:
+    """Ensure ~/.u2net/u2netp.onnx exists and is complete, downloading safely if missing."""
+    model_dir = Path(os.environ.get("U2NET_HOME") or (Path.home() / ".u2net")).expanduser()
+    model_path = model_dir / "u2netp.onnx"
+    if model_path.exists():
+        try:
+            if model_path.stat().st_size >= U2NETP_MIN_BYTES:
+                return model_path
+        except OSError:
+            pass
+        model_path.unlink(missing_ok=True)
+
+    model_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = model_dir / "u2netp.onnx.tmp"
+    tmp_path.unlink(missing_ok=True)
+
+    event_q.put(("prog", "10", 0, 1, ""))
+    req = urllib.request.Request(
+        U2NETP_MODEL_URL,
+        headers={"User-Agent": "TangerineLinux/0.1"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            content_len = resp.headers.get("Content-Length")
+            expected = int(content_len) if content_len and content_len.isdigit() else 4_700_000
+            downloaded = 0
+            last_pct = 10
+            with tmp_path.open("wb") as fh:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    downloaded += len(chunk)
+                    pct = min(45, 10 + int((downloaded / max(1, expected)) * 35))
+                    if pct >= last_pct + 2:
+                        last_pct = pct
+                        event_q.put(("prog", str(pct), 0, 1, ""))
+                fh.flush()
+                os.fsync(fh.fileno())
+
+        if not tmp_path.exists() or tmp_path.stat().st_size < U2NETP_MIN_BYTES:
+            raise RuntimeError("Downloaded u2netp.onnx model appears incomplete.")
+
+        tmp_path.replace(model_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    event_q.put(("prog", "45", 0, 1, ""))
+    return model_path
+
+
 def _ephemeral_remove_bg_child(tasks: list[tuple[str, str]], event_q: Any) -> None:
     """Run rembg u2netp background removal inside an isolated spawned process."""
     try:
+        # Prevent OpenMP/ONNX thread contention and futex deadlocks inside spawned Linux workers.
+        os.environ["OMP_NUM_THREADS"] = "2"
+        os.environ["OPENBLAS_NUM_THREADS"] = "1"
+        os.environ["MKL_NUM_THREADS"] = "1"
+        os.environ["ORT_DISABLE_ALL_OPTIMIZATION"] = "0"
+
+        _ensure_u2netp_model(event_q)
+
+        import onnxruntime as ort
         from PIL import Image as PilImage, ImageOps as PilImageOps
         from rembg import new_session, remove
 
-        session = new_session("u2netp")
+        sess_opts = ort.SessionOptions()
+        sess_opts.intra_op_num_threads = 2
+        sess_opts.inter_op_num_threads = 1
+        sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+
+        session = new_session("u2netp", sess_opts=sess_opts)
         total = len(tasks)
         for idx, (src_str, dst_str) in enumerate(tasks):
             try:
+                run_pct = 50 if total == 1 else max(50, int(((idx + 0.35) / total) * 95))
+                event_q.put(("prog", str(run_pct), idx, total, ""))
+
                 with PilImage.open(src_str) as opened:
                     img = PilImageOps.exif_transpose(opened)
                     out_img = None
                     try:
                         out_img = remove(img, session=session)
+                        save_pct = 85 if total == 1 else max(55, int(((idx + 0.80) / total) * 95))
+                        event_q.put(("prog", str(save_pct), idx, total, ""))
                         out_img.save(dst_str, format="PNG", optimize=True)
                     finally:
                         if out_img is not None and out_img is not img:
@@ -674,6 +753,12 @@ class ActionWorker(QRunnable):
         def _handle_event(item: tuple[str, str, int, int, str]) -> None:
             nonlocal succeeded, failed
             kind, payload, done_count, total, extra_text = item
+            if kind == "prog":
+                try:
+                    self.signals.progress.emit(min(99, max(5, int(payload))))
+                except ValueError:
+                    pass
+                return
             if kind == "ok":
                 succeeded += 1
                 outputs.append(Path(payload))
@@ -691,9 +776,19 @@ class ActionWorker(QRunnable):
 
         self.signals.progress.emit(5)
         proc.start()
+        deadline = time.monotonic() + AI_WORKER_TIMEOUT_SECONDS
+        timed_out = False
 
         try:
             while proc.is_alive():
+                if time.monotonic() > deadline:
+                    timed_out = True
+                    proc.terminate()
+                    proc.join(timeout=2)
+                    if proc.is_alive():
+                        proc.kill()
+                        proc.join(timeout=1)
+                    break
                 try:
                     _handle_event(event_q.get(timeout=0.1))
                 except py_queue.Empty:
@@ -714,9 +809,17 @@ class ActionWorker(QRunnable):
                     break
 
             event_q.close()
-            event_q.join_thread()
+            if timed_out:
+                event_q.cancel_join_thread()
+            else:
+                event_q.join_thread()
 
-        if proc.exitcode not in (0, None) and succeeded == 0 and not errors:
+        if timed_out:
+            failed = max(1, len(tasks) - succeeded)
+            errors.append(
+                f"{self.action_name} timed out after {int(AI_WORKER_TIMEOUT_SECONDS)}s."
+            )
+        elif proc.exitcode not in (0, None) and succeeded == 0 and not errors:
             failed = len(tasks)
             errors.append(f"AI worker process exited with code {proc.exitcode}")
 

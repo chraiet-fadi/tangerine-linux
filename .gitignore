@@ -17,3 +17,7 @@ build/
 # OS / IDE metadata
 .DS_Store
 *.swp
+
+# Node / Web
+node_modules/
+*.tsbuildinfo
