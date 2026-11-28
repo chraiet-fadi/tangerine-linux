@@ -138,6 +138,12 @@ For cloned installations, run the bundled uninstaller:
 
 ---
 
+## Inspiration
+
+The radial wheel interaction and glassmorphic dial UX of **TangerineLinux** were directly inspired by **Tangerine** for macOS. This project is an independent, open-source Linux reimplementation built from scratch with PyQt6, FFmpeg, Tesseract, and local ONNX models.
+
+---
+
 ## License & Author
 
 Released under the [MIT License](LICENSE) by **Fadi Chraiet** ([@chraiet-fadi](https://github.com/chraiet-fadi)).
