@@ -9,6 +9,9 @@
 ![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-Linux%20(X11%20%2F%20Wayland)-FCC624?style=flat-square&logo=linux&logoColor=black)
 ![License](https://img.shields.io/badge/License-MIT-FF6B00?style=flat-square)
+[![Live Interactive Demo](https://img.shields.io/badge/Live%20Interactive%20Demo-tangerine--linux.vercel.app-FF6B00?style=flat-square&logo=vercel&logoColor=white)](https://tangerine-linux.vercel.app)
+
+**[Live Interactive Demo → tangerine-linux.vercel.app](https://tangerine-linux.vercel.app)**
 
 ![TangerineLinux Demo](assets/demo.gif)
 

@@ -21,3 +21,4 @@ build/
 # Node / Web
 node_modules/
 *.tsbuildinfo
+.vercel/
