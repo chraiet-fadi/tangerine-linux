@@ -343,3 +343,26 @@ def unregister_default_shortcut() -> bool:
     if any(name in desktop for name in ("kde", "plasma")):
         return _unregister_kde_shortcut()
     return False
+
+
+def prewarm_rembg_cache() -> bool:
+    """Pre-compile rembg/pymatting numba caches and verify u2netp.onnx at setup time."""
+    cmd = [
+        sys.executable,
+        "-c",
+        "import os; os.environ['OMP_NUM_THREADS']='2'; "
+        "os.environ['OPENBLAS_NUM_THREADS']='1'; "
+        "os.environ['MKL_NUM_THREADS']='1'; "
+        "from rembg import new_session; new_session('u2netp')",
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=240,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False

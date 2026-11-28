@@ -28,7 +28,7 @@ from tangerine_linux.core.router import MediaCategory
 
 U2NETP_MODEL_URL = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx"
 U2NETP_MIN_BYTES = 4_000_000
-AI_WORKER_TIMEOUT_SECONDS = 45.0
+AI_WORKER_TIMEOUT_SECONDS = 120.0
 
 AUDIO_CODEC_BY_EXT: dict[str, list[str]] = {
     ".mp3": ["-c:a", "libmp3lame", "-q:a", "2"],
@@ -499,7 +499,11 @@ def _action_pdf_metadata_info(src: Path, reserved: set[Path]) -> Path:
 # --- Ephemeral AI Child Processes (Zero-Idle-RAM via "spawn") ---
 
 
-def _ensure_u2netp_model(event_q: Any) -> Path:
+def _ensure_u2netp_model(
+    event_q: Any,
+    start_pct: int = 40,
+    end_pct: int = 55,
+) -> Path:
     """Ensure ~/.u2net/u2netp.onnx exists and is complete, downloading safely if missing."""
     model_dir = Path(os.environ.get("U2NET_HOME") or (Path.home() / ".u2net")).expanduser()
     model_path = model_dir / "u2netp.onnx"
@@ -515,17 +519,17 @@ def _ensure_u2netp_model(event_q: Any) -> Path:
     tmp_path = model_dir / "u2netp.onnx.tmp"
     tmp_path.unlink(missing_ok=True)
 
-    event_q.put(("prog", "10", 0, 1, ""))
     req = urllib.request.Request(
         U2NETP_MODEL_URL,
         headers={"User-Agent": "TangerineLinux/0.1"},
     )
+    span = max(1, end_pct - start_pct)
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
             content_len = resp.headers.get("Content-Length")
             expected = int(content_len) if content_len and content_len.isdigit() else 4_700_000
             downloaded = 0
-            last_pct = 10
+            last_pct = start_pct
             with tmp_path.open("wb") as fh:
                 while True:
                     chunk = resp.read(65536)
@@ -533,7 +537,7 @@ def _ensure_u2netp_model(event_q: Any) -> Path:
                         break
                     fh.write(chunk)
                     downloaded += len(chunk)
-                    pct = min(45, 10 + int((downloaded / max(1, expected)) * 35))
+                    pct = min(end_pct, start_pct + int((downloaded / max(1, expected)) * span))
                     if pct >= last_pct + 2:
                         last_pct = pct
                         event_q.put(("prog", str(pct), 0, 1, ""))
@@ -548,12 +552,13 @@ def _ensure_u2netp_model(event_q: Any) -> Path:
         tmp_path.unlink(missing_ok=True)
         raise
 
-    event_q.put(("prog", "45", 0, 1, ""))
+    event_q.put(("prog", str(end_pct), 0, 1, ""))
     return model_path
 
 
 def _ephemeral_remove_bg_child(tasks: list[tuple[str, str]], event_q: Any) -> None:
     """Run rembg u2netp background removal inside an isolated spawned process."""
+    total = len(tasks)
     try:
         # Prevent OpenMP/ONNX thread contention and futex deadlocks inside spawned Linux workers.
         os.environ["OMP_NUM_THREADS"] = "2"
@@ -561,11 +566,16 @@ def _ephemeral_remove_bg_child(tasks: list[tuple[str, str]], event_q: Any) -> No
         os.environ["MKL_NUM_THREADS"] = "1"
         os.environ["ORT_DISABLE_ALL_OPTIMIZATION"] = "0"
 
-        _ensure_u2netp_model(event_q)
-
-        import onnxruntime as ort
+        event_q.put(("prog", "15", 0, total, ""))
+        import numpy as _np  # noqa: F401
         from PIL import Image as PilImage, ImageOps as PilImageOps
+
+        event_q.put(("prog", "25", 0, total, ""))
+        import onnxruntime as ort
         from rembg import new_session, remove
+
+        event_q.put(("prog", "40", 0, total, ""))
+        _ensure_u2netp_model(event_q, start_pct=40, end_pct=55)
 
         sess_opts = ort.SessionOptions()
         sess_opts.intra_op_num_threads = 2
@@ -573,18 +583,17 @@ def _ephemeral_remove_bg_child(tasks: list[tuple[str, str]], event_q: Any) -> No
         sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
 
         session = new_session("u2netp", sess_opts=sess_opts)
-        total = len(tasks)
         for idx, (src_str, dst_str) in enumerate(tasks):
             try:
-                run_pct = 50 if total == 1 else max(50, int(((idx + 0.35) / total) * 95))
-                event_q.put(("prog", str(run_pct), idx, total, ""))
+                seg_pct = 60 if total == 1 else max(60, int(((idx + 0.25) / total) * 95))
+                event_q.put(("prog", str(seg_pct), idx, total, ""))
 
                 with PilImage.open(src_str) as opened:
                     img = PilImageOps.exif_transpose(opened)
                     out_img = None
                     try:
                         out_img = remove(img, session=session)
-                        save_pct = 85 if total == 1 else max(55, int(((idx + 0.80) / total) * 95))
+                        save_pct = 85 if total == 1 else max(65, int(((idx + 0.80) / total) * 95))
                         event_q.put(("prog", str(save_pct), idx, total, ""))
                         out_img.save(dst_str, format="PNG", optimize=True)
                     finally:
@@ -596,7 +605,7 @@ def _ephemeral_remove_bg_child(tasks: list[tuple[str, str]], event_q: Any) -> No
             except Exception as exc:
                 event_q.put(("err", f"{Path(src_str).name}: {exc}", idx + 1, total, ""))
     except Exception as exc:
-        event_q.put(("fatal", str(exc), len(tasks), len(tasks), ""))
+        event_q.put(("fatal", str(exc), total, total, ""))
 
 
 def _ephemeral_ocr_child(tasks: list[tuple[str, str]], event_q: Any) -> None:
@@ -749,13 +758,21 @@ class ActionWorker(QRunnable):
         ocr_chunks: list[str] = []
         succeeded = 0
         failed = 0
+        max_progress = 5
+
+        def _emit_progress(pct: int) -> None:
+            nonlocal max_progress
+            clamped = min(99, max(max_progress, pct))
+            if clamped > max_progress:
+                max_progress = clamped
+            self.signals.progress.emit(clamped)
 
         def _handle_event(item: tuple[str, str, int, int, str]) -> None:
             nonlocal succeeded, failed
             kind, payload, done_count, total, extra_text = item
             if kind == "prog":
                 try:
-                    self.signals.progress.emit(min(99, max(5, int(payload))))
+                    _emit_progress(int(payload))
                 except ValueError:
                     pass
                 return
@@ -772,7 +789,7 @@ class ActionWorker(QRunnable):
                 errors.append(payload)
 
             if total > 0:
-                self.signals.progress.emit(min(99, max(5, int((done_count / total) * 100))))
+                _emit_progress(int((done_count / total) * 100))
 
         self.signals.progress.emit(5)
         proc.start()

@@ -46,6 +46,7 @@ from tangerine_linux.core.integration import (
     is_autostart_enabled,
     is_first_run,
     mark_configured,
+    prewarm_rembg_cache,
     register_default_shortcut,
     remove_desktop_files_and_config,
     unregister_default_shortcut,
@@ -205,7 +206,7 @@ def run_doctor() -> int:
 
 
 def run_setup() -> int:
-    """Apply autostart (--no-orb) and OS F9 shortcut, then print status."""
+    """Apply autostart (--no-orb), OS F9 shortcut, and pre-warm AI cache."""
     exec_path = _get_executable_path()
     autostart_ok = enable_autostart(True)
     shortcut_ok = register_default_shortcut()
@@ -222,6 +223,12 @@ def run_setup() -> int:
             "OS Shortcut          : [FALLBACK] Unsupported DE for native shortcut; "
             "in-process F9 listener will be used while running."
         )
+    print("Warming up local AI background removal cache...", flush=True)
+    warmup_ok = prewarm_rembg_cache()
+    if warmup_ok:
+        print("AI Cache (u2netp)    : [OK] Pre-compiled & verified", flush=True)
+    else:
+        print("AI Cache (u2netp)    : [DEFERRED] Will complete on first Remove BG run", flush=True)
     return 0
 
 
